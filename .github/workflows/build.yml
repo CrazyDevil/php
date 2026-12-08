@@ -7,6 +7,10 @@ on:
         description: "Build even if the newest PHP versions are already released"
         type: boolean
         default: false
+      only:
+        description: "Test one version (e.g. 8.5.13) without releasing"
+        type: string
+        default: ""
   schedule:
     - cron: "17 3 * * 1"   # Mondays: only builds when php.net has a new patch release
 
@@ -43,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ${{ fromJSON(needs.plan.outputs.versions) }}
+        php: ${{ fromJSON(inputs.only != '' && format('["{0}"]', inputs.only) || needs.plan.outputs.versions) }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PHP_VERSION_FULL: ${{ matrix.php }}
@@ -99,6 +103,22 @@ jobs:
           done
           exit 75
 
+      # The build tool only says "returned 1", and the log files cannot be read from outside.
+      - name: Explain a failed build
+        if: failure()
+        run: |
+          set +e
+          so="$PWD/buildroot/modules/xdebug.so"
+          ls -l buildroot/bin buildroot/modules
+          buildroot/bin/php -r '$c = curl_version(); echo "curl {$c["version"]}, c-ares: ", $c["ares"] ?? "none", "\n";'
+          echo "--- loading Xdebug"
+          buildroot/bin/php -n -d zend_extension="$so" -v 2>&1 | head -20
+          echo "--- symbols Xdebug needs that php does not export"
+          nm -u "$so" | sort -u > need.txt
+          nm -gU buildroot/bin/php | awk '{print $NF}' | sort -u > have.txt
+          wc -l need.txt have.txt
+          comm -23 need.txt have.txt | grep -E '^_+(php|zend|sapi|OnUpdate|compiler|executor|core|smart|spl|gc_)' | head -100
+
       - name: Check the result
         run: |
           set -euo pipefail
@@ -150,6 +170,7 @@ jobs:
 
   release:
     needs: [plan, build]
+    if: inputs.only == ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
