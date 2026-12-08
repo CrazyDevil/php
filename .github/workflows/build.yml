@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Build even if the newest PHP versions are already released"
+        description: "Rebuild all versions, even those already released"
         type: boolean
         default: false
       only:
@@ -12,7 +12,7 @@ on:
         type: string
         default: ""
   schedule:
-    - cron: "17 3 * * 1"   # Mondays: only builds when php.net has a new patch release
+    - cron: "17 3 * * 1"   # Mondays: only builds the versions with a new patch release
 
 concurrency:
   group: build-php
@@ -38,6 +38,7 @@ jobs:
       - id: plan
         env:
           FORCE: ${{ inputs.force }}
+          ONLY: ${{ inputs.only }}
           RELEASE_URL: https://github.com/${{ github.repository }}/releases/latest/download
         run: python3 scripts/plan.py
 
@@ -50,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ${{ fromJSON(inputs.only != '' && format('["{0}"]', inputs.only) || needs.plan.outputs.versions) }}
+        php: ${{ fromJSON(needs.plan.outputs.versions) }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PHP_VERSION_FULL: ${{ matrix.php }}
@@ -184,6 +185,12 @@ jobs:
           path: dist
           pattern: php-*
           merge-multiple: true
+      - name: Keep the versions that were not rebuilt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --dir previous
+          python3 scripts/carry-over.py previous dist
       - run: python3 scripts/make-index.py dist
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

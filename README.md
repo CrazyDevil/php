@@ -9,7 +9,8 @@ with two differences from its official builds:
 ## Building
 
 Actions → "Build PHP for LaravelChamp" → "Run workflow". It also runs every Monday and then only builds
-when php.net has a new patch release. Each run that builds creates a release with all four versions;
+the versions for which php.net has a new patch release; `force` rebuilds all of them. Each run that builds
+creates a release with all four versions (unchanged ones are copied from the last release);
 the app reads `releases/latest/download/versions.json`.
 
 GitHub switches off scheduled workflows in public repositories after 60 days without activity;

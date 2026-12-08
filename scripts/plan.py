@@ -1,4 +1,4 @@
-"""Decides what to build: the newest patch of each PHP minor, unless the last release already has them all."""
+"""Decides what to build: every PHP minor whose newest patch is not in the last release yet."""
 import json
 import os
 import urllib.error
@@ -12,17 +12,23 @@ def read(url):
         return json.load(response)
 
 
-versions = [read(f"https://www.php.net/releases/index.php?json&version={m}")["version"] for m in MINORS]
-
-released = []
-for minor in MINORS:
+def released(minor):
     try:
-        released.append(read(f"{os.environ['RELEASE_URL']}/version_{minor.replace('.', '')}.json")["php-version"])
+        return read(f"{os.environ['RELEASE_URL']}/version_{minor.replace('.', '')}.json")["php-version"]
     except urllib.error.HTTPError as error:
         if error.code != 404:
             raise
+        return None
 
-build = os.environ.get("FORCE") == "true" or released != versions
-print("newest:", versions, "released:", released, "build:", build)
+
+newest = {m: read(f"https://www.php.net/releases/index.php?json&version={m}")["version"] for m in MINORS}
+published = {m: released(m) for m in MINORS}
+only = os.environ.get("ONLY", "")
+force = os.environ.get("FORCE") == "true"
+
+# The versions that are not built are copied from the last release (carry-over.py).
+versions = [only] if only else [newest[m] for m in MINORS if force or newest[m] != published[m]]
+
+print("newest:", newest, "released:", published, "build:", versions)
 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-    output.write(f"versions={json.dumps(versions)}\nbuild={'true' if build else 'false'}\n")
+    output.write(f"versions={json.dumps(versions)}\nbuild={'true' if versions else 'false'}\n")
