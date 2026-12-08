@@ -1,0 +1,166 @@
+name: Build PHP for LaravelChamp
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if the newest PHP versions are already released"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 3 * * 1"   # Mondays: only builds when php.net has a new patch release
+
+concurrency:
+  group: build-php
+  cancel-in-progress: false
+
+env:
+  # static-php-cli, pinned so that a build only changes when we change this line.
+  SPC_REF: 2f8eeec211e1527c4b00df5733c4292a44a5fafb
+  # The extensions of the official "bulk" builds.
+  EXTENSIONS: apcu,bcmath,bz2,calendar,ctype,curl,dba,dom,event,exif,fileinfo,filter,ftp,gd,gmp,iconv,imagick,imap,intl,mbregex,mbstring,mysqli,mysqlnd,opcache,openssl,opentelemetry,pcntl,pdo,pdo_mysql,pgsql,phar,posix,protobuf,readline,redis,session,shmop,simplexml,soap,sockets,sodium,sqlite3,swoole,swoole-hook-mysql,swoole-hook-pgsql,swoole-hook-sqlite,sysvmsg,sysvsem,sysvshm,tokenizer,xml,xmlreader,xmlwriter,xsl,zip,zlib
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.plan.outputs.versions }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          FORCE: ${{ inputs.force }}
+          RELEASE_URL: https://github.com/${{ github.repository }}/releases/latest/download
+        run: python3 scripts/plan.py
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    name: PHP ${{ matrix.php }}
+    runs-on: macos-15   # Apple Silicon
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ${{ fromJSON(needs.plan.outputs.versions) }}
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PHP_VERSION_FULL: ${{ matrix.php }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: crazywhalecc/static-php-cli
+          ref: ${{ env.SPC_REF }}
+
+      - uses: actions/checkout@v4
+        with:
+          path: champ
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: 8.4
+          tools: pecl, composer
+          extensions: curl, openssl, mbstring, filter
+          ini-values: memory_limit=-1
+
+      - uses: actions/cache@v4
+        with:
+          path: downloads
+          key: spc-downloads-${{ env.SPC_REF }}-${{ matrix.php }}
+
+      - run: composer update -q --no-interaction --no-scripts --no-progress --prefer-dist --no-dev
+
+      # curl with c-ares ignores /etc/resolver, so PHP could not find local sites.
+      # Without it curl uses the macOS name lookup.
+      - name: Build curl without c-ares
+        run: |
+          python3 - <<'PY'
+          path = "src/Package/Target/curl.php"
+          old = "->optionalPackage('libcares', '-DENABLE_ARES=ON')"
+          source = open(path).read()
+          assert source.count(old) == 1, "static-php-cli changed, adjust this patch"
+          open(path, "w").write(source.replace(old, "->addConfigureArgs('-DENABLE_ARES=OFF')"))
+          PY
+
+      - run: bin/spc doctor --auto-fix
+
+      - name: Build PHP and Xdebug
+        run: |
+          # Exit code 75 is a download error; only that is worth another attempt.
+          set +e
+          for attempt in 1 2 3; do
+            bin/spc build --build-cli --build-fpm "$EXTENSIONS" --build-shared=xdebug --with-suggests \
+              --dl-with-php="$PHP_VERSION_FULL" --dl-retry=5 --dl-prefer-binary --dl-ignore-cache=php-src
+            code=$?
+            [ "$code" -eq 0 ] && exit 0
+            [ "$code" -ne 75 ] && exit "$code"
+            sleep 30
+          done
+          exit 75
+
+      - name: Check the result
+        run: |
+          set -euo pipefail
+          php=buildroot/bin/php
+          test "$($php -r 'echo PHP_VERSION;')" = "$PHP_VERSION_FULL"
+          buildroot/bin/php-fpm -v
+          $php -r '$c = curl_version(); echo "curl {$c["version"]}\n";
+            if (!empty($c["ares"])) { echo "c-ares is still linked\n"; exit(1); }'
+
+          # A name that only /etc/resolver-style lookup via getaddrinfo knows about.
+          sudo mkdir -p /etc/resolver
+          printf 'nameserver 127.0.0.1\nport 5399\n' | sudo tee /etc/resolver/champcheck
+          python3 "$GITHUB_WORKSPACE/champ/scripts/dns.py" 5399 &
+          python3 -m http.server 8099 --bind 127.0.0.1 &
+          sleep 3
+          $php -r '$h = curl_init("http://site.champcheck:8099/");
+            curl_setopt_array($h, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20]);
+            curl_exec($h); $code = curl_getinfo($h, CURLINFO_RESPONSE_CODE);
+            echo "local site: $code ", curl_error($h), "\n"; exit($code === 200 ? 0 : 1);'
+
+          xdebug="$PWD/buildroot/modules/xdebug.so"
+          $php -n -d zend_extension="$xdebug" -v | grep Xdebug
+          buildroot/bin/php-fpm -n -d zend_extension="$xdebug" -v | grep Xdebug
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir dist
+          suffix=macos-aarch64
+          tar -czf "dist/php-$PHP_VERSION_FULL-cli-$suffix.tar.gz" -C buildroot/bin php
+          tar -czf "dist/php-$PHP_VERSION_FULL-fpm-$suffix.tar.gz" -C buildroot/bin php-fpm
+          tar -czf "dist/php-$PHP_VERSION_FULL-xdebug-$suffix.tar.gz" -C buildroot/modules xdebug.so
+          tar -czf "dist/php-$PHP_VERSION_FULL-licenses.tar.gz" -C buildroot license
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: php-${{ matrix.php }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-${{ matrix.php }}
+          path: log/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: php-*
+          merge-multiple: true
+      - run: python3 scripts/make-index.py dist
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "build-$(date -u +%Y%m%d)-$GITHUB_RUN_NUMBER" dist/* --title "PHP $(date -u +%F)" --notes "Built by run $GITHUB_RUN_NUMBER."
